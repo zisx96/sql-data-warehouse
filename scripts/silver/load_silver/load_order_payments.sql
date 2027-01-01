@@ -1,34 +1,59 @@
 
 /*
-=========================================================
+===============================================================================
 Stored Procedure: silver.load_order_payments
-=========================================================
+===============================================================================
+
 Purpose:
-    Load cleansed and validated payment records
-    from Bronze into Silver.
+    Load cleansed and validated payment records from Bronze into Silver.
+
+Source:
+    bronze.order_payments
+
+Targets:
+    silver.order_payments
+    silver.order_payments_rejects
 
 Processing:
     1. Capture procedure execution start time.
-    2. Begin transaction.
-    3. Perform full refresh of Silver and rejected tables.
-    4. Standardize Bronze payment records.
-    5. Validate required fields and data types.
-    6. Validate payment identifiers and order references.
-    7. Validate payment types.
-    8. Identify duplicate payment records.
-    9. Identify payment sequence anomalies.
-   10. Correct zero installments for credit-card payments
-       from 0 to 1 as a documented Silver transformation.
-   11. Insert rejected records with rejection reasons.
-   12. Insert valid records into Silver.
-   13. Commit transaction and report execution statistics.
+    2. Begin transaction and perform a full refresh.
+    3. Extract raw Bronze records while preserving original values.
+    4. Standardize and convert payment records.
+    5. Calculate payment sequence statistics for each order.
+    6. Identify duplicate records and validate payment attributes.
+    7. Validate order references against Silver orders.
+    8. Generate rejection reasons for invalid records.
+    9. Insert rejected records with original source values.
+   10. Identify payment installment corrections.
+   11. Insert valid records into Silver.
+   12. Capture inserted, rejected, and corrected record counts.
+   13. Commit transaction and display execution summary.
 
-Notes:
+Validation Rules:
+    - order_id must be a valid 32-character hexadecimal identifier.
+    - order_id must exist in silver.orders.
+    - payment_sequential must be a positive integer.
+    - payment_type must be an accepted payment type.
+    - payment_installments must be a valid non-negative integer.
+    - payment_value must be a valid non-negative decimal.
+    - (order_id, payment_sequential) must be unique.
+
+Business Rules:
     - Payment sequence anomalies are retained in Silver.
     - payment_type = 'not_defined' is retained.
     - payment_value = 0 is retained.
-    - Original Bronze data is not modified.
-=========================================================
+    - Zero installments for credit-card payments are corrected
+      to 1 in Silver.
+    - Original Bronze data remains unchanged.
+
+Error Handling:
+    - XACT_ABORT ensures transaction safety.
+    - TRY...CATCH handles errors.
+    - THROW returns the original error to the caller.
+
+Load Strategy:
+    Full Refresh
+===============================================================================
 */
 
 CREATE OR ALTER PROCEDURE silver.load_order_payments
@@ -38,82 +63,112 @@ BEGIN
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
 
-    -- Variables for execution time tracking
-    DECLARE @start_time DATETIME2(3);
+
+    -- =========================================================================
+    -- 1. DECLARE EXECUTION VARIABLES
+    -- =========================================================================
+
+    DECLARE @start_time DATETIME2(3) = SYSDATETIME();
     DECLARE @end_time DATETIME2(3);
-    DECLARE @duration_seconds INT;
+
+    DECLARE @duration_seconds BIGINT;
     DECLARE @duration_ms BIGINT;
 
-    DECLARE @inserted_rows INT = 0;
-    DECLARE @rejected_rows INT = 0;
-    DECLARE @corrected_rows INT = 0;
+    DECLARE @total_records BIGINT = 0;
+    DECLARE @inserted_rows BIGINT = 0;
+    DECLARE @rejected_rows BIGINT = 0;
+    DECLARE @corrected_rows BIGINT = 0;
 
-    -- Capture procedure execution start time
-    SET @start_time = SYSDATETIME();
 
     BEGIN TRY
 
-        PRINT '=============================================';
-        PRINT 'Loading Silver Order Payments';
-        PRINT '=============================================';
+
+        /*
+        -----------------------------------------------------------------------
+        STEP 1: FULL REFRESH
+        -----------------------------------------------------------------------
+        Remove existing Silver and rejected records before loading
+        the latest complete Bronze dataset.
+        */
 
         BEGIN TRANSACTION;
-
-        --------------------------------------------------
-        -- 1. Full refresh of Silver and rejected tables
-        --------------------------------------------------
 
         TRUNCATE TABLE silver.order_payments;
         TRUNCATE TABLE silver.order_payments_rejects;
 
 
-        --------------------------------------------------
-        -- 2. Stage and standardize Bronze records
-        --------------------------------------------------
+        /*
+        -----------------------------------------------------------------------
+        STEP 2: EXTRACT AND STANDARDIZE BRONZE DATA
+        -----------------------------------------------------------------------
+        Preserve original source values for rejection traceability.
 
-        IF OBJECT_ID('tempdb..#stg_order_payments') IS NOT NULL
-            DROP TABLE #stg_order_payments;
+        Transformations:
+            - TRIM(): Remove leading and trailing spaces.
+            - NULLIF(): Convert empty strings into NULL.
+            - LOWER(): Standardize payment type casing.
+            - TRY_CONVERT(): Safely convert values into appropriate
+              SQL Server data types.
+        */
+
+        DROP TABLE IF EXISTS #stg_order_payments;
 
         SELECT
-
-            -- Original Bronze values
+            -- Preserve original Bronze values
             CONVERT(VARCHAR(50), bp.order_id) AS raw_order_id,
             CONVERT(VARCHAR(50), bp.payment_sequential) AS raw_payment_sequential,
             CONVERT(VARCHAR(50), bp.payment_type) AS raw_payment_type,
             CONVERT(VARCHAR(50), bp.payment_installments) AS raw_payment_installments,
             CONVERT(VARCHAR(50), bp.payment_value) AS raw_payment_value,
 
-            -- Standardized values
+            -- Standardize values
             NULLIF(TRIM(bp.order_id), '') AS order_id,
             NULLIF(TRIM(bp.payment_sequential), '') AS payment_sequential,
             NULLIF(LOWER(TRIM(bp.payment_type)), '') AS payment_type,
             NULLIF(TRIM(bp.payment_installments), '') AS payment_installments,
             NULLIF(TRIM(bp.payment_value), '') AS payment_value,
 
-            -- Converted values
-            TRY_CONVERT(INT, NULLIF(TRIM(bp.payment_sequential), ''))
-                AS payment_sequential_int,
+            -- Convert values
+            TRY_CONVERT(
+                INT,
+                NULLIF(TRIM(bp.payment_sequential), '')
+            ) AS payment_sequential_int,
 
-            TRY_CONVERT(INT, NULLIF(TRIM(bp.payment_installments), ''))
-                AS payment_installments_int,
+            TRY_CONVERT(
+                INT,
+                NULLIF(TRIM(bp.payment_installments), '')
+            ) AS payment_installments_int,
 
-            TRY_CONVERT(DECIMAL(10,2), NULLIF(TRIM(bp.payment_value), ''))
-                AS payment_value_decimal
+            TRY_CONVERT(
+                DECIMAL(10,2),
+                NULLIF(TRIM(bp.payment_value), '')
+            ) AS payment_value_decimal
 
         INTO #stg_order_payments
         FROM bronze.order_payments bp;
 
 
-        --------------------------------------------------
-        -- 3. Calculate payment sequence statistics
-        --------------------------------------------------
-        -- Sequence numbers are evaluated per order.
-        -- A valid sequence should start at 1 and be
-        -- continuous (1,2,3...).
-        --------------------------------------------------
+        -- Calculate total source records
 
-        IF OBJECT_ID('tempdb..#payment_sequence_stats') IS NOT NULL
-            DROP TABLE #payment_sequence_stats;
+        SELECT
+            @total_records = COUNT_BIG(*)
+        FROM #stg_order_payments;
+
+
+        /*
+        -----------------------------------------------------------------------
+        STEP 3: CALCULATE PAYMENT SEQUENCE STATISTICS
+        -----------------------------------------------------------------------
+        Evaluate payment sequence numbers independently for each order.
+
+        A valid sequence should start at 1 and remain continuous
+        (1, 2, 3, ...).
+
+        Sequence anomalies are retained in Silver and classified
+        using is_payment_sequence_valid.
+        */
+
+        DROP TABLE IF EXISTS #payment_sequence_stats;
 
         SELECT
             order_id,
@@ -122,7 +177,6 @@ BEGIN
             COUNT(DISTINCT payment_sequential_int) AS sequence_count
 
         INTO #payment_sequence_stats
-
         FROM #stg_order_payments
 
         WHERE LEN(order_id) = 32
@@ -131,12 +185,23 @@ BEGIN
         GROUP BY order_id;
 
 
-        --------------------------------------------------
-        -- 4. Identify duplicates and validate records
-        --------------------------------------------------
+        /*
+        -----------------------------------------------------------------------
+        STEP 4: IDENTIFY DUPLICATES AND VALIDATE RECORDS
+        -----------------------------------------------------------------------
+        duplicate_count:
+            Identifies records sharing the same order_id
+            and payment_sequential.
 
-        IF OBJECT_ID('tempdb..#classified_order_payments') IS NOT NULL
-            DROP TABLE #classified_order_payments;
+        is_payment_sequence_valid:
+            Indicates whether payment sequence numbers start at 1
+            and remain continuous.
+
+        CONCAT_WS:
+            Combines all applicable rejection reasons.
+        */
+
+        DROP TABLE IF EXISTS #classified_order_payments;
 
         ;WITH duplicate_check AS
         (
@@ -145,7 +210,9 @@ BEGIN
 
                 COUNT(*) OVER
                 (
-                    PARTITION BY order_id, payment_sequential_int
+                    PARTITION BY
+                        order_id,
+                        payment_sequential_int
                 ) AS duplicate_count
 
             FROM #stg_order_payments
@@ -178,7 +245,8 @@ BEGIN
 
             NULLIF
             (
-                CONCAT_WS('; ',
+                CONCAT_WS(
+                    '; ',
 
                     -- Validate order_id
                     CASE
@@ -269,13 +337,16 @@ BEGIN
             ) AS rejection_reason
 
         INTO #classified_order_payments
-
         FROM validation;
 
 
-        --------------------------------------------------
-        -- 5. Insert rejected records
-        --------------------------------------------------
+        /*
+        -----------------------------------------------------------------------
+        STEP 5: INSERT REJECTED RECORDS
+        -----------------------------------------------------------------------
+        Insert invalid and duplicate records into the rejected table,
+        preserving original Bronze values.
+        */
 
         INSERT INTO silver.order_payments_rejects
         (
@@ -296,18 +367,25 @@ BEGIN
             rejection_reason
 
         FROM #classified_order_payments
-
         WHERE rejection_reason IS NOT NULL;
 
         SET @rejected_rows = @@ROWCOUNT;
 
 
-        --------------------------------------------------
-        -- 6. Count credit-card installment corrections
-        --------------------------------------------------
+        /*
+        -----------------------------------------------------------------------
+        STEP 6: IDENTIFY CREDIT-CARD INSTALLMENT CORRECTIONS
+        -----------------------------------------------------------------------
+        Count valid credit-card records with zero installments.
+
+        Business transformation:
+            Correct payment_installments from 0 to 1 during
+            the Silver loading process.
+            Original Bronze data remains unchanged.
+        */
 
         SELECT
-            @corrected_rows = COUNT(*)
+            @corrected_rows = COUNT_BIG(*)
 
         FROM #classified_order_payments
 
@@ -316,9 +394,15 @@ BEGIN
           AND payment_installments_int = 0;
 
 
-        --------------------------------------------------
-        -- 7. Insert valid records into Silver
-        --------------------------------------------------
+        /*
+        -----------------------------------------------------------------------
+        STEP 7: LOAD VALID RECORDS INTO SILVER
+        -----------------------------------------------------------------------
+        Insert records that pass all validation rules.
+
+        Apply the documented credit-card installment correction.
+        Retain payment sequence anomalies with their validity flag.
+        */
 
         INSERT INTO silver.order_payments
         (
@@ -332,14 +416,10 @@ BEGIN
 
         SELECT
             order_id,
-
             payment_sequential_int,
-
             payment_type,
 
-            -- Silver transformation:
-            -- Correct zero installments for credit-card
-            -- payments to 1. Bronze remains unchanged.
+            -- Silver transformation: Correct zero installments to 1
             CASE
                 WHEN payment_type = 'credit_card'
                  AND payment_installments_int = 0
@@ -348,35 +428,41 @@ BEGIN
             END,
 
             payment_value_decimal,
-
             is_payment_sequence_valid
 
         FROM #classified_order_payments
-
         WHERE rejection_reason IS NULL;
 
         SET @inserted_rows = @@ROWCOUNT;
 
 
-        --------------------------------------------------
-        -- 8. Drop temporary tables
-        --------------------------------------------------
+        /*
+        -----------------------------------------------------------------------
+        STEP 8: CLEAN UP TEMPORARY TABLES
+        -----------------------------------------------------------------------
+        Remove temporary staging tables after processing.
+        */
 
-        DROP TABLE #classified_order_payments;
-        DROP TABLE #payment_sequence_stats;
-        DROP TABLE #stg_order_payments;
+        DROP TABLE IF EXISTS #classified_order_payments;
+        DROP TABLE IF EXISTS #payment_sequence_stats;
+        DROP TABLE IF EXISTS #stg_order_payments;
 
 
-        --------------------------------------------------
-        -- 9. Commit transaction
-        --------------------------------------------------
+        /*
+        -----------------------------------------------------------------------
+        STEP 9: COMMIT TRANSACTION
+        -----------------------------------------------------------------------
+        Commit all changes after successful processing.
+        */
 
         COMMIT TRANSACTION;
 
 
-        --------------------------------------------------
-        -- 10. Execution statistics
-        --------------------------------------------------
+        /*
+        -----------------------------------------------------------------------
+        STEP 10: EXECUTION SUMMARY
+        -----------------------------------------------------------------------
+        */
 
         SET @end_time = SYSDATETIME();
 
@@ -386,25 +472,45 @@ BEGIN
         SET @duration_ms =
             DATEDIFF_BIG(MILLISECOND, @start_time, @end_time);
 
-        PRINT '=============================================';
-        PRINT 'Order Payments Load Completed Successfully';
-        PRINT '=============================================';
-        PRINT 'Inserted rows: ' + CAST(@inserted_rows AS VARCHAR(20));
-        PRINT 'Rejected rows: ' + CAST(@rejected_rows AS VARCHAR(20));
-        PRINT 'Corrected installment rows: ' + CAST(@corrected_rows AS VARCHAR(20));
-        PRINT 'Start time: ' + CONVERT(VARCHAR(30), @start_time, 121);
-        PRINT 'End time: ' + CONVERT(VARCHAR(30), @end_time, 121);
-        PRINT 'Duration (seconds): ' + CAST(@duration_seconds AS VARCHAR(20));
-        PRINT 'Duration (milliseconds): ' + CAST(@duration_ms AS VARCHAR(20));
-        PRINT '=============================================';
+
+        PRINT '=============================================================';
+        PRINT 'SILVER ORDER PAYMENTS LOAD COMPLETED SUCCESSFULLY';
+        PRINT '=============================================================';
+
+        PRINT 'Total Records       : ' + CAST(@total_records AS VARCHAR(20));
+        PRINT 'Inserted Records    : ' + CAST(@inserted_rows AS VARCHAR(20));
+        PRINT 'Rejected Records    : ' + CAST(@rejected_rows AS VARCHAR(20));
+        PRINT 'Corrected Records   : ' + CAST(@corrected_rows AS VARCHAR(20));
+
+        PRINT '-------------------------------------------------------------';
+
+        PRINT 'Start Time          : ' + CONVERT(VARCHAR(23), @start_time, 121);
+        PRINT 'End Time            : ' + CONVERT(VARCHAR(23), @end_time, 121);
+
+        PRINT 'Duration (Seconds)  : ' + CAST(@duration_seconds AS VARCHAR(20));
+        PRINT 'Duration (ms)       : ' + CAST(@duration_ms AS VARCHAR(20));
+
+        PRINT '=============================================================';
+
 
     END TRY
-
     BEGIN CATCH
+
+        /*
+        -----------------------------------------------------------------------
+        ERROR HANDLING
+        -----------------------------------------------------------------------
+        */
 
         IF @@TRANCOUNT > 0
             ROLLBACK TRANSACTION;
 
+
+        DROP TABLE IF EXISTS #classified_order_payments;
+        DROP TABLE IF EXISTS #payment_sequence_stats;
+        DROP TABLE IF EXISTS #stg_order_payments;
+
+
         SET @end_time = SYSDATETIME();
 
         SET @duration_seconds =
@@ -413,13 +519,22 @@ BEGIN
         SET @duration_ms =
             DATEDIFF_BIG(MILLISECOND, @start_time, @end_time);
 
-        PRINT '=============================================';
-        PRINT 'ERROR OCCURRED DURING ORDER PAYMENTS LOAD';
-        PRINT 'Error message: ' + ERROR_MESSAGE();
-        PRINT 'Error number: ' + CAST(ERROR_NUMBER() AS VARCHAR(20));
-        PRINT 'Duration (seconds): ' + CAST(@duration_seconds AS VARCHAR(20));
-        PRINT 'Duration (milliseconds): ' + CAST(@duration_ms AS VARCHAR(20));
-        PRINT '=============================================';
+
+        PRINT '=============================================================';
+        PRINT 'SILVER ORDER PAYMENTS LOAD FAILED';
+        PRINT '=============================================================';
+
+        PRINT 'Error Message       : ' + ERROR_MESSAGE();
+        PRINT 'Error Number        : ' + CAST(ERROR_NUMBER() AS VARCHAR(20));
+        PRINT 'Error Line          : ' + CAST(ERROR_LINE() AS VARCHAR(20));
+
+        PRINT 'Start Time          : ' + CONVERT(VARCHAR(23), @start_time, 121);
+        PRINT 'End Time            : ' + CONVERT(VARCHAR(23), @end_time, 121);
+
+        PRINT 'Duration (Seconds)  : ' + CAST(@duration_seconds AS VARCHAR(20));
+        PRINT 'Duration (ms)       : ' + CAST(@duration_ms AS VARCHAR(20));
+
+        PRINT '=============================================================';
 
         THROW;
 
