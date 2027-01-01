@@ -1,71 +1,59 @@
 /*
-=========================================================
+===============================================================================
 Stored Procedure: silver.load_order_items
-=========================================================
+===============================================================================
 
 Purpose:
-    Load cleansed, standardized, and validated order item
-    records from the Bronze layer into the Silver layer.
+    Load cleansed, standardized, and validated order item records
+    from Bronze into Silver.
 
 Source:
     bronze.order_items
 
-Target:
+Targets:
     silver.order_items
-
-Rejected Records:
     silver.order_items_rejected
 
 Processing:
     1. Capture procedure execution start time.
-    2. Begin transaction and perform a full refresh of
-       Silver and rejected tables.
-    3. Extract raw Bronze records while preserving original
-       values for traceability.
-    4. Standardize and convert source columns into
-       appropriate SQL Server data types.
-    5. Validate mandatory fields, data types, numeric
-       values, identifier lengths, and composite key
-       uniqueness.
+    2. Begin transaction and perform a full refresh.
+    3. Extract raw Bronze records while preserving original values.
+    4. Standardize and convert source columns into appropriate data types.
+    5. Validate mandatory fields, data types, numeric values,
+       identifier lengths, and composite key uniqueness.
     6. Generate rejection reasons for invalid records.
-    7. Insert rejected records with original source values
-       into the rejected table.
-    8. Insert valid records into silver.order_items.
-    9. Capture valid and rejected record counts and
-       execution duration.
-    10. Commit the transaction if successful; otherwise,
-        roll back and raise the error.
+    7. Insert rejected records with original source values.
+    8. Insert valid records into Silver.
+    9. Capture total, valid, and rejected record counts.
+    10. Display execution summary and duration.
+    11. Commit the transaction if successful; otherwise roll back.
 
 Validation Rules:
-    - order_id, product_id, and seller_id must be
-      non-empty 32-character identifiers.
+    - order_id, product_id, and seller_id must be non-empty
+      32-character identifiers.
     - order_item_id must be a valid positive integer.
     - shipping_limit_date must be a valid datetime.
-    - price and freight_value must be valid non-negative
-      decimal values.
+    - price and freight_value must be valid non-negative decimals.
     - (order_id, order_item_id) must be unique.
 
 Deduplication Strategy:
     - Duplicate composite keys are rejected.
-    - All records sharing a duplicate composite key are
-      rejected rather than arbitrarily selecting one.
+    - All records sharing a duplicate composite key are rejected.
 
-Transaction Handling:
-    - Uses TRY...CATCH for error handling.
-    - Uses XACT_ABORT ON for transaction safety.
-    - Rolls back the transaction if an error occurs.
+Error Handling:
+    - XACT_ABORT ensures transaction safety.
+    - TRY...CATCH handles errors.
+    - THROW returns the original error to the caller.
 
-Execution Tracking:
-    - Records procedure start and end times.
-    - Reports valid records, rejected records, and
-      execution duration.
-
-=========================================================
+Load Strategy:
+    Full Refresh
+===============================================================================
 */
 
 CREATE OR ALTER PROCEDURE silver.load_order_items
 AS
 BEGIN
+
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
 
@@ -76,27 +64,43 @@ BEGIN
     DECLARE @duration_ms BIGINT;
 
     -- Variables for load summary
-    DECLARE @valid_records BIGINT;
-    DECLARE @rejected_records BIGINT;
+    DECLARE @total_records BIGINT = 0;
+    DECLARE @valid_records BIGINT = 0;
+    DECLARE @rejected_records BIGINT = 0;
 
+    -- Capture procedure execution start time
     SET @start_time = SYSDATETIME();
 
     BEGIN TRY
 
+        -- Start transaction to ensure atomic loading
         BEGIN TRANSACTION;
 
-        PRINT 'Starting Silver Order Items Load';
 
-        ---------------------------------------------------
-        -- 1. Full refresh
-        ---------------------------------------------------
+        /*
+        -----------------------------------------------------------------------
+        STEP 1: FULL REFRESH
+        -----------------------------------------------------------------------
+        Remove existing Silver and rejected records before loading
+        the latest complete Bronze dataset.
+        */
 
         TRUNCATE TABLE silver.order_items;
         TRUNCATE TABLE silver.order_items_rejected;
 
-        ---------------------------------------------------
-        -- 2. Extract and standardize Bronze data
-        ---------------------------------------------------
+
+        /*
+        -----------------------------------------------------------------------
+        STEP 2: EXTRACT AND STANDARDIZE BRONZE DATA
+        -----------------------------------------------------------------------
+        Preserve original source values for rejection traceability.
+
+        Transformations:
+            - TRIM(): Remove leading and trailing spaces.
+            - NULLIF(): Convert empty strings into NULL.
+            - TRY_CONVERT(): Safely convert source values into
+              appropriate SQL Server data types.
+        */
 
         DROP TABLE IF EXISTS #staged_order_items;
 
@@ -113,112 +117,131 @@ BEGIN
             -- Standardize and convert values
             NULLIF(TRIM(b.order_id), '') AS order_id,
 
-            TRY_CONVERT(INT,
+            TRY_CONVERT(
+                INT,
                 NULLIF(TRIM(b.order_item_id), '')
             ) AS order_item_id,
 
             NULLIF(TRIM(b.product_id), '') AS product_id,
             NULLIF(TRIM(b.seller_id), '') AS seller_id,
 
-            TRY_CONVERT(DATETIME2(3),
+            TRY_CONVERT(
+                DATETIME2(3),
                 NULLIF(TRIM(b.shipping_limit_date), '')
             ) AS shipping_limit_date,
 
-            TRY_CONVERT(DECIMAL(10,2),
+            TRY_CONVERT(
+                DECIMAL(10,2),
                 NULLIF(TRIM(b.price), '')
             ) AS price,
 
-            TRY_CONVERT(DECIMAL(10,2),
+            TRY_CONVERT(
+                DECIMAL(10,2),
                 NULLIF(TRIM(b.freight_value), '')
             ) AS freight_value
 
         INTO #staged_order_items
         FROM bronze.order_items b;
 
-        ---------------------------------------------------
-        -- 3. Validate records and generate rejection reasons
-        ---------------------------------------------------
+
+        /*
+        -----------------------------------------------------------------------
+        STEP 3: VALIDATE RECORDS AND GENERATE REJECTION REASONS
+        -----------------------------------------------------------------------
+        Validate mandatory fields, data types, numeric values,
+        identifier lengths, and composite key uniqueness.
+
+        CONCAT_WS:
+            Combines all applicable rejection reasons.
+
+        duplicate_key_count:
+            Identifies all records sharing the same
+            (order_id, order_item_id) composite key.
+
+        All records sharing a duplicate composite key are rejected.
+        */
 
         DROP TABLE IF EXISTS #validated_order_items;
 
         SELECT
             d.*,
 
-            CONCAT_WS('; ',
+            CONCAT_WS(
+                '; ',
 
                 CASE
                     WHEN d.order_id IS NULL
-                    THEN 'Missing order_id'
+                        THEN 'Missing order_id'
                 END,
 
                 CASE
                     WHEN d.order_item_id IS NULL
-                    THEN 'Missing or invalid order_item_id'
+                        THEN 'Missing or invalid order_item_id'
                 END,
 
                 CASE
                     WHEN d.order_item_id <= 0
-                    THEN 'Invalid order_item_id'
+                        THEN 'Invalid order_item_id'
                 END,
 
                 CASE
                     WHEN d.product_id IS NULL
-                    THEN 'Missing product_id'
+                        THEN 'Missing product_id'
                 END,
 
                 CASE
                     WHEN d.seller_id IS NULL
-                    THEN 'Missing seller_id'
+                        THEN 'Missing seller_id'
                 END,
 
                 CASE
                     WHEN d.shipping_limit_date IS NULL
-                    THEN 'Missing or invalid shipping_limit_date'
+                        THEN 'Missing or invalid shipping_limit_date'
                 END,
 
                 CASE
                     WHEN d.price IS NULL
-                    THEN 'Missing or invalid price'
+                        THEN 'Missing or invalid price'
                 END,
 
                 CASE
                     WHEN d.price < 0
-                    THEN 'Negative price'
+                        THEN 'Negative price'
                 END,
 
                 CASE
                     WHEN d.freight_value IS NULL
-                    THEN 'Missing or invalid freight_value'
+                        THEN 'Missing or invalid freight_value'
                 END,
 
                 CASE
                     WHEN d.freight_value < 0
-                    THEN 'Negative freight_value'
+                        THEN 'Negative freight_value'
                 END,
 
                 CASE
                     WHEN d.order_id IS NOT NULL
-                         AND LEN(d.order_id) <> 32
-                    THEN 'Invalid order_id length'
+                     AND LEN(d.order_id) <> 32
+                        THEN 'Invalid order_id length'
                 END,
 
                 CASE
                     WHEN d.product_id IS NOT NULL
-                         AND LEN(d.product_id) <> 32
-                    THEN 'Invalid product_id length'
+                     AND LEN(d.product_id) <> 32
+                        THEN 'Invalid product_id length'
                 END,
 
                 CASE
                     WHEN d.seller_id IS NOT NULL
-                         AND LEN(d.seller_id) <> 32
-                    THEN 'Invalid seller_id length'
+                     AND LEN(d.seller_id) <> 32
+                        THEN 'Invalid seller_id length'
                 END,
 
                 CASE
                     WHEN d.order_id IS NOT NULL
-                         AND d.order_item_id IS NOT NULL
-                         AND d.duplicate_key_count > 1
-                    THEN 'Duplicate order_id and order_item_id'
+                     AND d.order_item_id IS NOT NULL
+                     AND d.duplicate_key_count > 1
+                        THEN 'Duplicate order_id and order_item_id'
                 END
 
             ) AS rejection_reason
@@ -240,9 +263,14 @@ BEGIN
 
         ) d;
 
-        ---------------------------------------------------
-        -- 4. Insert rejected records
-        ---------------------------------------------------
+
+        /*
+        -----------------------------------------------------------------------
+        STEP 4: INSERT REJECTED RECORDS
+        -----------------------------------------------------------------------
+        Insert invalid records and duplicate composite keys into
+        the rejected table, preserving original source values.
+        */
 
         INSERT INTO silver.order_items_rejected
         (
@@ -255,6 +283,7 @@ BEGIN
             freight_value,
             rejection_reason
         )
+
         SELECT
             raw_order_id,
             raw_order_item_id,
@@ -268,20 +297,30 @@ BEGIN
         FROM #validated_order_items
         WHERE NULLIF(rejection_reason, '') IS NOT NULL;
 
-        ---------------------------------------------------
-        -- 5. Extract valid records
-        ---------------------------------------------------
+
+        /*
+        -----------------------------------------------------------------------
+        STEP 5: EXTRACT VALID RECORDS
+        -----------------------------------------------------------------------
+        Create a temporary table containing only records that
+        pass all validation rules.
+        */
 
         DROP TABLE IF EXISTS #valid_order_items;
 
-        SELECT *
+        SELECT
+            *
         INTO #valid_order_items
         FROM #validated_order_items
         WHERE NULLIF(rejection_reason, '') IS NULL;
 
-        ---------------------------------------------------
-        -- 6. Load valid records into Silver
-        ---------------------------------------------------
+
+        /*
+        -----------------------------------------------------------------------
+        STEP 6: LOAD VALID RECORDS INTO SILVER
+        -----------------------------------------------------------------------
+        Insert validated records into the Silver order_items table.
+        */
 
         INSERT INTO silver.order_items
         (
@@ -293,6 +332,7 @@ BEGIN
             price,
             freight_value
         )
+
         SELECT
             order_id,
             order_item_id,
@@ -301,66 +341,131 @@ BEGIN
             shipping_limit_date,
             price,
             freight_value
+
         FROM #valid_order_items;
 
-        ---------------------------------------------------
-        -- 7. Capture load summary
-        ---------------------------------------------------
 
-        SELECT @valid_records = COUNT(*)
+        /*
+        -----------------------------------------------------------------------
+        STEP 7: CAPTURE LOAD SUMMARY
+        -----------------------------------------------------------------------
+        Calculate the total, valid, and rejected record counts.
+        */
+
+        SELECT
+            @total_records = COUNT_BIG(*)
+        FROM #staged_order_items;
+
+        SELECT
+            @valid_records = COUNT_BIG(*)
         FROM silver.order_items;
 
-        SELECT @rejected_records = COUNT(*)
+        SELECT
+            @rejected_records = COUNT_BIG(*)
         FROM silver.order_items_rejected;
 
-        ---------------------------------------------------
-        -- 8. Execution time tracking
-        ---------------------------------------------------
+
+        /*
+        -----------------------------------------------------------------------
+        STEP 8: CLEAN UP TEMPORARY TABLES
+        -----------------------------------------------------------------------
+        Remove temporary staging tables after processing.
+        */
+
+        DROP TABLE IF EXISTS #valid_order_items;
+        DROP TABLE IF EXISTS #validated_order_items;
+        DROP TABLE IF EXISTS #staged_order_items;
+
+
+        /*
+        -----------------------------------------------------------------------
+        STEP 9: COMMIT TRANSACTION AND CALCULATE EXECUTION TIME
+        -----------------------------------------------------------------------
+        */
+
+        COMMIT TRANSACTION;
 
         SET @end_time = SYSDATETIME();
-
-        SET @duration_ms =
-            DATEDIFF_BIG(MILLISECOND, @start_time, @end_time);
 
         SET @duration_seconds =
             DATEDIFF(SECOND, @start_time, @end_time);
 
-        COMMIT TRANSACTION;
+        SET @duration_ms =
+            DATEDIFF_BIG(MILLISECOND, @start_time, @end_time);
 
-        ---------------------------------------------------
-        -- 9. Display execution summary
-        ---------------------------------------------------
 
-        PRINT 'Silver Order Items Load Completed';
+        /*
+        -----------------------------------------------------------------------
+        STEP 10: DISPLAY EXECUTION SUMMARY
+        -----------------------------------------------------------------------
+        */
 
-        PRINT 'Valid Records: '
-            + CAST(@valid_records AS VARCHAR(20));
+        PRINT '=============================================================';
+        PRINT 'SILVER ORDER ITEMS LOAD COMPLETED SUCCESSFULLY';
+        PRINT '=============================================================';
 
-        PRINT 'Rejected Records: '
-            + CAST(@rejected_records AS VARCHAR(20));
+        PRINT 'Total Records       : ' + CAST(@total_records AS VARCHAR(20));
+        PRINT 'Inserted Records    : ' + CAST(@valid_records AS VARCHAR(20));
+        PRINT 'Rejected Records    : ' + CAST(@rejected_records AS VARCHAR(20));
 
-        PRINT 'Execution Duration (Seconds): '
-            + CAST(@duration_seconds AS VARCHAR(20));
+        PRINT '-------------------------------------------------------------';
 
-        PRINT 'Execution Duration (Milliseconds): '
-            + CAST(@duration_ms AS VARCHAR(20));
+        PRINT 'Start Time          : ' + CONVERT(VARCHAR(23), @start_time, 121);
+        PRINT 'End Time            : ' + CONVERT(VARCHAR(23), @end_time, 121);
+
+        PRINT 'Duration (Seconds)  : ' + CAST(@duration_seconds AS VARCHAR(20));
+        PRINT 'Duration (ms)       : ' + CAST(@duration_ms AS VARCHAR(20));
+
+        PRINT '=============================================================';
+
 
     END TRY
-
     BEGIN CATCH
+
+        /*
+        -----------------------------------------------------------------------
+        ERROR HANDLING
+        -----------------------------------------------------------------------
+        Roll back the transaction if it is still active.
+        Clean up temporary tables and display error details.
+        THROW preserves and returns the original SQL error.
+        */
 
         IF @@TRANCOUNT > 0
             ROLLBACK TRANSACTION;
 
-        PRINT 'Error Occurred During Silver Order Items Load';
+        DROP TABLE IF EXISTS #valid_order_items;
+        DROP TABLE IF EXISTS #validated_order_items;
+        DROP TABLE IF EXISTS #staged_order_items;
 
-        PRINT 'Error Message: ' + ERROR_MESSAGE();
+        SET @end_time = SYSDATETIME();
 
-        PRINT 'Error Number: '
-            + CAST(ERROR_NUMBER() AS VARCHAR(20));
+        SET @duration_seconds =
+            DATEDIFF(SECOND, @start_time, @end_time);
 
-        PRINT 'Error Line: '
-            + CAST(ERROR_LINE() AS VARCHAR(20));
+        SET @duration_ms =
+            DATEDIFF_BIG(MILLISECOND, @start_time, @end_time);
+
+
+        -- Display error details
+
+        PRINT '=============================================================';
+        PRINT 'SILVER LAYER LOAD: ORDER ITEMS FAILED';
+        PRINT '=============================================================';
+
+        PRINT 'Error Message       : ' + ERROR_MESSAGE();
+        PRINT 'Error Number        : ' + CAST(ERROR_NUMBER() AS VARCHAR(20));
+        PRINT 'Error Line          : ' + CAST(ERROR_LINE() AS VARCHAR(20));
+
+        PRINT '-------------------------------------------------------------';
+
+        PRINT 'Start Time          : ' + CONVERT(VARCHAR(23), @start_time, 121);
+        PRINT 'End Time            : ' + CONVERT(VARCHAR(23), @end_time, 121);
+
+        PRINT 'Duration (Seconds)  : ' + CAST(@duration_seconds AS VARCHAR(20));
+        PRINT 'Duration (ms)       : ' + CAST(@duration_ms AS VARCHAR(20));
+
+        PRINT '=============================================================';
 
         THROW;
 
