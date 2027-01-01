@@ -1,5 +1,4 @@
 
-
 /*
 =========================================================
 DDL Script: Create Silver Tables
@@ -409,13 +408,54 @@ GO
 
 IF OBJECT_ID('silver.sellers', 'U') IS NULL
 BEGIN
-    CREATE TABLE silver.sellers (
+    CREATE TABLE silver.sellers
+    (
         seller_id CHAR(32) NOT NULL,
-        seller_zip_code_prefix CHAR(5),
-        seller_city NVARCHAR(100),
-        seller_state CHAR(2),
+
+        seller_zip_code_prefix CHAR(5) NOT NULL,
+
+        seller_city VARCHAR(100) NULL,
+
+        seller_state CHAR(2) NOT NULL,
 
         dwh_create_date DATETIME2(3)
+            NOT NULL DEFAULT SYSUTCDATETIME(),
+
+        CONSTRAINT PK_silver_sellers
+            PRIMARY KEY (seller_id),
+
+        CONSTRAINT CK_silver_sellers_zip_code
+            CHECK (
+                seller_zip_code_prefix NOT LIKE '%[^0-9]%'
+            ),
+
+        CONSTRAINT CK_silver_sellers_state
+            CHECK (
+                seller_state NOT LIKE '%[^A-Z]%'
+            )
+    );
+END;
+GO
+
+-- =============================================
+-- 7.1 REJECTED SELLERS
+-- =============================================
+
+IF OBJECT_ID('silver.sellers_rejects', 'U') IS NULL
+BEGIN
+    CREATE TABLE silver.sellers_rejects
+    (
+        seller_id VARCHAR(50) NULL,
+
+        seller_zip_code_prefix VARCHAR(50) NULL,
+
+        seller_city VARCHAR(500) NULL,
+
+        seller_state VARCHAR(50) NULL,
+
+        rejection_reason VARCHAR(500) NOT NULL,
+
+        dwh_reject_date DATETIME2(3)
             NOT NULL DEFAULT SYSUTCDATETIME()
     );
 END;
@@ -425,19 +465,56 @@ GO
 -- 8. GEOLOCATION
 -- =============================================
 
-IF OBJECT_ID('silver.geolocation', 'U') IS NULL
-BEGIN
-    CREATE TABLE silver.geolocation (
-        geolocation_zip_code_prefix CHAR(5),
-        geolocation_lat DECIMAL(10,7),
-        geolocation_lng DECIMAL(10,7),
-        geolocation_city NVARCHAR(100),
-        geolocation_state CHAR(2),
+IF OBJECT_ID('silver.geolocation', 'U') IS NOT NULL
+    DROP TABLE silver.geolocation;
+GO
 
-        dwh_create_date DATETIME2(3)
-            NOT NULL DEFAULT SYSUTCDATETIME()
-    );
-END;
+CREATE TABLE silver.geolocation
+(
+    geolocation_id  BIGINT IDENTITY(1,1) NOT NULL,
+    zip_code_prefix CHAR(5) NOT NULL,
+    latitude        DECIMAL(18,15) NOT NULL,
+    longitude       DECIMAL(18,15) NOT NULL,
+    city            NVARCHAR(100) NOT NULL,
+    state           CHAR(2) NOT NULL,
+
+    CONSTRAINT PK_silver_geolocation
+        PRIMARY KEY (geolocation_id),
+
+    CONSTRAINT UQ_silver_geolocation
+        UNIQUE
+        (
+            zip_code_prefix,
+            latitude,
+            longitude,
+            city,
+            state
+        )
+);
+GO
+
+-- =============================================
+-- 8.1 REJECTED GEOLOCATION
+-- =============================================
+
+IF OBJECT_ID('silver.geolocation_rejects', 'U') IS NOT NULL
+    DROP TABLE silver.geolocation_rejects;
+GO
+
+CREATE TABLE silver.geolocation_rejects
+(
+    reject_id        BIGINT IDENTITY(1,1) NOT NULL,
+    zip_code_prefix  VARCHAR(50) NULL,
+    latitude         VARCHAR(50) NULL,
+    longitude        VARCHAR(50) NULL,
+    city             VARCHAR(255) NULL,
+    state            VARCHAR(50) NULL,
+    rejection_reason VARCHAR(1000) NOT NULL,
+    rejection_date   DATETIME2 DEFAULT GETDATE(),
+
+    CONSTRAINT PK_silver_geolocation_rejects
+        PRIMARY KEY (reject_id)
+);
 GO
 
 -- =============================================
