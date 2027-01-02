@@ -1,8 +1,10 @@
 # Data warehouse architecture
 
-The project uses a three-layer Medallion Architecture:
 
 <img width="5466" height="2781" alt="architecture" src="https://github.com/user-attachments/assets/dd0abbbf-65cc-4461-891e-a71964243d6a" />
+
+
+## The project uses a three-layer Medallion Architecture:
 
 - **Bronze:** raw Olist CSV ingestion into source-aligned tables.
 - **Silver:** typed, cleansed, standardized, and validated data. Invalid records are retained in rejected-record tables where applicable.
