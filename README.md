@@ -45,7 +45,7 @@ BRONZE  (raw source tables)
       |  Bronze load procedure
       v
 SILVER  (cleansed and validated tables)
-      | \
+      | 
       |  \--> Rejected-record tables
       |
       v
