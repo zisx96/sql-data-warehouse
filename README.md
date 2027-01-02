@@ -168,14 +168,14 @@ sql-datawarehouse/
 │   └── README.md
 │
 ├── scripts/
+│   ├── init_database.sql
 │   ├── bronze/
 │   │   ├── ddl_bronze.sql
-│   │   └── procedures/
-│   │       └── load_bronze.sql
+│   │   └── proc_load_bronze.sql
 │   │
 │   ├── silver/
 │   │   ├── ddl_silver.sql
-│   │   ├── procedures/
+│   │   ├── load_silver/
 │   │   │   ├── load_customers.sql
 │   │   │   ├── load_orders.sql
 │   │   │   ├── load_order_items.sql
@@ -201,7 +201,6 @@ sql-datawarehouse/
 │   ├── architecture.md
 │   └── architecture.drawio
 │
-├── .gitignore
 ├── LICENSE
 └── README.md
 ```
